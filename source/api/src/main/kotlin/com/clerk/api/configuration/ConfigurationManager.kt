@@ -25,6 +25,7 @@ import com.clerk.api.network.serialization.fold
 import com.clerk.api.network.serialization.successOrElse
 import com.clerk.api.session.GetTokenOptions
 import com.clerk.api.session.fetchToken
+import com.clerk.api.sso.SSOService
 import com.clerk.api.storage.StorageHelper
 import com.clerk.api.storage.StorageKey
 import java.lang.ref.WeakReference
@@ -218,7 +219,22 @@ internal class ConfigurationManager {
           AppLifecycleListener.configure {
             if (hasConfigured) {
               scope.launch {
-                refreshClientAndEnvironment(options, retryCount = 0)
+                // Skip lifecycle refresh when an OAuth/SSO redirect is in progress.
+                // The authorizationComplete() flow will update the client state with the
+                // authenticated session. A concurrent GET /v1/client from the lifecycle
+                // refresh returns a new empty client that overwrites the authenticated
+                // session, causing a permanent loss of session state.
+                if (SSOService.hasPendingAuthentication() ||
+                    SSOService.hasPendingExternalAccountConnection()
+                ) {
+                  if (Clerk.debugMode) {
+                    ClerkLog.d(
+                      "Skipping lifecycle refresh — OAuth/SSO redirect in progress"
+                    )
+                  }
+                } else {
+                  refreshClientAndEnvironment(options, retryCount = 0)
+                }
                 startTokenRefresh()
               }
             }
@@ -825,8 +841,30 @@ internal class ConfigurationManager {
    * Updates the Clerk singleton state with successfully loaded data.
    *
    * This method is called only when both client and environment data have been loaded successfully.
+   * It includes protective logic to prevent an empty client from overwriting an authenticated
+   * client that has active sessions (session downgrade protection).
    */
   private fun updateClerkState(client: Client, environment: Environment) {
+    // Session downgrade protection: if the current client has active sessions and the
+    // incoming client has a different ID with zero sessions, skip the client update.
+    // This prevents the race condition where a lifecycle-triggered GET /v1/client returns
+    // a new empty client that overwrites the authenticated session established by the
+    // OAuth completion response.
+    if (Clerk.clientInitialized) {
+      val currentClient = Clerk.client
+      val hasActiveSessions = currentClient.sessions.any {
+        it.status == com.clerk.api.session.Session.SessionStatus.ACTIVE
+      }
+      if (hasActiveSessions && client.id != currentClient.id && client.sessions.isEmpty()) {
+        ClerkLog.w(
+          "Blocked session downgrade — current client ${currentClient.id} has active sessions, " +
+            "incoming client ${client.id} has none. Skipping client update."
+        )
+        Clerk.updateEnvironment(environment)
+        return
+      }
+    }
+
     Clerk.updateClient(client)
     Clerk.updateEnvironment(environment)
 
